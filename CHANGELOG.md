@@ -4,6 +4,101 @@ All notable GymApp changes are documented here.
 
 ## [Unreleased]
 
+## [android-v2.10.0] - 2026-11-24
+
+Native Android app release (GitHub release `android-v2.10.0`) with phone APK
+`gymapp-2.10.0.apk` and watch APK `gymapp-watch-2.10.0.apk`. Update phone and watch together.
+For the heart-rate curve, update TESS first (route `POST /gym/v1/heart`).
+
+### Added
+
+- Heart-rate curve to TESS: new setting "Pulskurve an TESS senden" (off by default, personal profile only). When on, the exact heart-rate curve (every sample with quality, gaps kept as gaps) of each finished workout started after switching it on is sent to TESS. Older workouts and the Test profile are never sent; no heart data in logs.
+- Left/right sets: an exercise can be marked "Pro Seite" (Mehr › Übungen). Its sets then have two rep values (left and right) and one shared weight, on phone and watch; the rest starts after the whole set, corrections and the history keep both values. Progression uses the weaker side (minimum). Sync fields `per_side`, `reps_left`, `reps_right` are optional (contract amendment I); older data works unchanged.
+
+### Fixed
+
+- A weight changed on the phone for the open set (wheel, direct entry, add-ons, applied hint) now reaches the watch at once, before the set is logged. An independently edited watch draft keeps its value.
+
+## [android-v2.9.1] - 2026-11-19
+
+Native Android app release (GitHub release `android-v2.9.1`) with phone APK
+`gymapp-2.9.1.apk` and watch APK `gymapp-watch-2.9.1.apk`. Update phone and watch together.
+
+### Fixed
+
+- Timed exercises (Farmer's Hold, plank): the stopwatch is now the big main action "Zeit starten" in the pinned bottom area of the set screen instead of a small button below the input block. While it runs the time is shown large (mm:ss) next to the target, and "Stopp und Satz speichern" saves the measured time as seconds. The seconds wheel stays for manual values, and a set can be saved without measuring.
+- Timed exercises are always measured in seconds, whatever the plan says: an exercise created in the plan editor, added during the workout or by the assistant, or taken from a plan with a rep target had the metric "reps", so phone and watch offered no stopwatch. The plan editor shows and edits seconds targets in 5 s steps up to 10 minutes (it said "Wdh." and stopped at 60).
+- During a measurement the notification shows the running time instead of the planned value.
+
+## [android-v2.9.0] - 2026-11-18
+
+Native Android app release (GitHub release `android-v2.9.0`) with phone APK
+`gymapp-2.9.0.apk` and watch APK `gymapp-watch-2.9.0.apk`. Update phone and watch together.
+
+### Fixed
+
+- Phone and watch recover incomplete workout transfers, retry pending changes promptly, and process workout events independently. Server pulls preserve active workouts with local changes or a watch replica. The watch shows how many changes are still pending.
+- During live handoff, the watch waits for a burst of phone edits to settle before changing the workout view and keeps edits in progress.
+- Health Connect: deleting a personal workout also removes its exported exercise session and heart-rate records. Exercise records now carry the recording device, the plan name as title and time-zone offsets, so earlier exports are replaced once.
+- Watch: the header shows only the time and, while recording, the pulse; long exercise names stay inside the round display (two lines, smaller font); round buttons use monochrome icons instead of text symbols, including a clean heart for the pulse.
+
+### Changed
+
+- The navigation recorder is always on for phone and watch, without a switch. It starts a new recording per workout and after 3 h, keeps the newest 20 recordings for at most 14 days (phone 100 MB, watch 20 MB), takes no watch screenshots in ambient mode, and can be shared or deleted in the settings. Masking is unchanged.
+
+## [android-v2.8.1] - 2026-11-18
+
+Native Android app release (GitHub release `android-v2.8.1`) with phone APK
+`gymapp-2.8.1.apk` and watch APK `gymapp-watch-2.8.1.apk`. Update phone and watch together.
+
+### Fixed
+
+- Phone and watch resolve repeated disputes about the same set in one choice. The phone clears conflicts for deleted workouts on startup and reports a failed resolution.
+- The conflict notice and the Test profile banner clear the phone status bar. Settings and workout screens account for the space already taken by the banner.
+- On reconnect, both devices apply a pending workout batch before updating the visible session, focus and timer. Each event retains its original ID, predecessor and individual acknowledgement.
+
+## [android-v2.8.0] - 2026-11-18
+
+Native Android app release (GitHub release `android-v2.8.0`) with phone APK
+`gymapp-2.8.0.apk` and watch APK `gymapp-watch-2.8.0.apk`. Roll out the TESS
+server change (progression amendment H) first.
+
+### Added
+
+- Watch: redesign after the design spec (`android/docs/watch-design-spec.md`) on Wear Material 3: time on every screen, three pages (exercises, set, training) with page indicator, start flow gym → mode → packing list, set screen with target range and tap-to-edit editor, effort picker after each set (5 s, preselection marked as automatic), clean rest screen with "Als Nächstes" preview, machine setup and one-tap weight suggestion, exercise-finished and device-setup screens, notes with quick chips and voice/keyboard, ambient mode after the guidelines, weight-increase scene and summary; new app icon matching the phone
+- Earlier progression (phone, watch and server): one strong set with entered reserve proves a higher working weight (e.g. 180 kg × 10 after always 170 kg), in-workout next-step suggestion, start one step lower after two failed sessions in a row; new optional set field `effort_source` (sync protocol amendment H)
+- Heart rate on the watch starts automatically after one-time consent, with a clear status and the real error reason
+- Temporary navigation recorder on phone and watch (off by default, only in this version) to analyse real navigation; export as ZIP via the share sheet
+
+### Fixed
+
+- Watch: views no longer jump on their own; navigation changes only on real events, typed values survive remote updates
+- Next exercise after a jump is the first open exercise, identical on phone and watch
+- "Aktion nicht möglich" removed: no-op actions are ignored, real rejections name the reason for 3 s
+
+### Validation
+
+- CI: core, app, wear-backend and watch tests, lint and assemble green; on-device checks of spec section P still open
+
+## [android-v2.7.0] - 2026-11-17
+
+Native Android app release (GitHub release `android-v2.7.0`) with phone APK
+`gymapp-2.7.0.apk` and watch APK `gymapp-watch-2.7.0.apk`.
+
+### Added
+
+- Watch: vertically scrolling start screen with settings, progress (frequency, working weights, comparable bests per gym) and history; horizontal gestures to info and controls during a workout; round-safe rest screen; own launcher icon
+- Watch: built-in updater that finds the matching watch APK in GitHub releases, verifies size, SHA-256, package, version and signature and offers the install (the first version with the updater has to be installed manually once)
+- Phone: after a one-time Health Connect approval, finished personal workouts are exported automatically, including workouts without pulse and pulse data that arrives later; the Test profile stays local
+
+### Changed
+
+- Phone/watch sync: pending events are kept and retried until applied, publications are no longer cancelled by new database changes, and updated devices check the event order; a complete session index removes deleted finished workouts from the watch history
+
+### Validation
+
+- Full Gradle check (core, app, wear-backend, watch) with 310 unit tests; phone/watch sync, gestures and Health Connect still need testing on real hardware
+
 ## [android-v2.6.0] - 2026-11-17
 
 Native Android app release (GitHub release `android-v2.6.0`). The release now

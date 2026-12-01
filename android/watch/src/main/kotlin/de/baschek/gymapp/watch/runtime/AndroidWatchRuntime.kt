@@ -40,7 +40,7 @@ class AndroidWatchRuntime(private val app: WatchApplication, private val request
         val intent = Intent(app, HeartRecordingService::class.java).setAction(HeartRecordingService.ACTION_START)
             .putExtra("session", sessionId).putExtra("profile", profile.name)
         try { ContextCompat.startForegroundService(app, intent) }
-        catch (_: Exception) { RuntimeMonitor.state.update { it.copy(recordingLabel = "Pulsaufzeichnung nicht verfügbar") } }
+        catch (e: Exception) { RuntimeMonitor.state.update { it.copy(recordingLabel = "Pulsaufzeichnung nicht verfügbar", heartError = "foreground service could not start: ${e.javaClass.simpleName}") } }
     }
     override fun stopRecording() {
         if (state.value.recordingLabel != "Aufzeichnung läuft" && state.value.recordingLabel != "Aufzeichnung wird beendet") return
@@ -66,11 +66,10 @@ class AndroidWatchRuntime(private val app: WatchApplication, private val request
             try {
                 val nodes = Tasks.await(Wearable.getNodeClient(app).connectedNodes)
                 RuntimeMonitor.state.update { it.copy(connectionLabel = if (nodes.isEmpty()) "Nur Uhr" else "Synchronisiere …") }
-                val repository = app.repository.value
-                if (repository?.state?.value?.profile == de.baschek.gymapp.core.wear.events.WorkoutProfile.PERSONAL) WatchTransport.sendHello(app)
-                if (repository != null) WatchTransport.sendPending(app, repository.state.value.outbox)
+                WatchTransport.sendHello(app)
+                WatchTransport.sendPending(app)
                 HeartTransfer.retry(app)
-                RuntimeMonitor.state.update { it.copy(connectionLabel = if (nodes.isEmpty()) "Nur Uhr" else "Handy verbunden", pendingCount = (repository?.state?.value?.pendingEvents ?: 0) + HeartQueue(app).pending().size) }
+                RuntimeMonitor.state.update { it.copy(connectionLabel = if (nodes.isEmpty()) "Nur Uhr" else "Handy verbunden", pendingCount = (app.repository.value?.state?.value?.pendingEvents ?: 0) + HeartQueue(app).pending().size) }
             } catch (_: Exception) { RuntimeMonitor.state.update { it.copy(connectionLabel = "Sync-Fehler") } }
         }
     }
@@ -78,6 +77,17 @@ class AndroidWatchRuntime(private val app: WatchApplication, private val request
         app.scope.launch {
             try { app.repository.value?.resolve(if (useLatest) ConflictChoice.NEWEST else ConflictChoice.MINE) }
             catch (_: Exception) { RuntimeMonitor.state.update { it.copy(connectionLabel = "Konflikt") } }
+        }
+    }
+    override fun openPhoneHealthSettings() {
+        app.scope.launch {
+            try {
+                val repo = app.repository.value ?: return@launch
+                if (repo.state.value.profile != de.baschek.gymapp.core.wear.events.WorkoutProfile.PERSONAL) return@launch
+                val nodes = Tasks.await(Wearable.getNodeClient(app).connectedNodes)
+                if (nodes.isEmpty()) { RuntimeMonitor.state.update { it.copy(connectionLabel = "Nur Uhr") }; return@launch }
+                nodes.forEach { Tasks.await(Wearable.getMessageClient(app).sendMessage(it.id, "/gymapp/open-health/v1", byteArrayOf())) }
+            } catch (_: Exception) { RuntimeMonitor.state.update { it.copy(connectionLabel = "Sync-Fehler") } }
         }
     }
     override fun openPhone() {

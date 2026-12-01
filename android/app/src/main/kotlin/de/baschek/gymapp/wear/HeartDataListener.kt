@@ -63,9 +63,16 @@ class HeartDataListener : WearableListenerService() {
                     changed
                 } ?: continue
                 if (accepted) {
-                    val allowed = HealthExportConsent(this).allowed(recording.sessionId)
+                    val allowed = HealthExportConsent(this).enabled()
                     runBlocking { publishHealthStatus(this@HeartDataListener, recording.sessionId, recording.version, if (allowed) "PENDING" else "NOT_ENABLED") }
-                    if (allowed) HealthExportWorker.enqueue(this, recording.sessionId)
+                    if (allowed) {
+                        HealthExportWorker.enqueue(this, recording.sessionId)
+                        val container = (application as GymApplication).container
+                        container.health.onRecordingChanged(container.appScope)
+                    }
+                    // A late or corrected recording goes to TESS with the next sync run (own switch, personal profile only).
+                    if (de.baschek.gymapp.health.TessHeartConsent(this).enabled())
+                        (application as GymApplication).container.scheduler.requestSync()
                 }
                 val ack = PutDataMapRequest.create("/gymapp/heart-ack/v1/$hash/$version").apply {
                     dataMap.putString("attempt", java.util.UUID.randomUUID().toString())
