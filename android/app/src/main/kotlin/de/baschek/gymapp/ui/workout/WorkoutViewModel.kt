@@ -27,6 +27,7 @@ import de.baschek.gymapp.data.SettingKeys
 import de.baschek.gymapp.data.Stored
 import de.baschek.gymapp.telemetry.Telemetry
 import de.baschek.gymapp.timer.TimerState
+import de.baschek.gymapp.timer.TimerPhase
 import de.baschek.gymapp.ui.SyncUi
 import de.baschek.gymapp.ui.SyncUiSource
 import de.baschek.gymapp.workout.SetInput
@@ -48,7 +49,7 @@ import java.time.ZoneId
 sealed interface SessionLoad {
     data object Loading : SessionLoad
     data object Missing : SessionLoad
-    data class Ready(val id: String, val session: Session) : SessionLoad
+    data class Ready(val id: String, val session: Session, val finishedOnWatch: Boolean) : SessionLoad
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -62,7 +63,10 @@ class WorkoutViewModel(private val c: AppContainer, private val sessionId: Strin
     val sync: StateFlow<SyncUi> = SyncUiSource(c, viewModelScope).state
 
     val load: StateFlow<SessionLoad> = sessionFlow
-        .map { if (it == null) SessionLoad.Missing else SessionLoad.Ready(it.id, it.value) }
+        .map { stored ->
+            if (stored == null) SessionLoad.Missing else SessionLoad.Ready(stored.id, stored.value,
+                stored.value.status == SessionStatus.COMPLETED && repo.lastSessionEditFromWatch(stored.id))
+        }
         .state(SessionLoad.Loading)
 
     /** Levels, add-ons and setup values per exercise id from the machine profiles of the session's gym. */
@@ -188,8 +192,23 @@ class WorkoutViewModel(private val c: AppContainer, private val sessionId: Strin
         viewModelScope.launch { repo.setSetting(SettingKeys.KEEP_SCREEN_ON, if (on) "1" else "0") }
     }
 
+    fun startTimedSet(exerciseId: String, setId: String, label: String) {
+        if (c.timer.state.value?.phase == TimerPhase.SET) return
+        c.timer.start(TimerPhase.SET, label, sessionId = sessionId, exerciseId = exerciseId, setId = setId)
+    }
+
+    fun cancelSetTimer() {
+        if (c.timer.state.value?.phase == TimerPhase.SET) c.timer.stop()
+    }
+
     fun logSet(exerciseId: String, setId: String, input: SetInput) {
         viewModelScope.launch { c.workout.logSet(sessionId, exerciseId, setId, input) }
+    }
+
+    fun updatePlannedWeight(exerciseId: String, setId: String, weight: Double) {
+        viewModelScope.launch {
+            repo.updatePlannedSetWeight(sessionId, exerciseId, setId, weight)
+        }
     }
 
     fun skipSet(exerciseId: String, setId: String, reason: SkipReason) {

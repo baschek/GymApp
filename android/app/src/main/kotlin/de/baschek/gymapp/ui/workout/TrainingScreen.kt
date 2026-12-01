@@ -37,6 +37,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import de.baschek.gymapp.core.model.EffortSource
 import de.baschek.gymapp.core.model.Session
 import de.baschek.gymapp.core.model.SessionExercise
 import de.baschek.gymapp.core.model.SetStatus
@@ -46,12 +47,18 @@ import de.baschek.gymapp.core.progression.freeWeights
 import de.baschek.gymapp.core.training.NotificationReps
 import de.baschek.gymapp.core.training.SetCorrection
 import de.baschek.gymapp.core.training.SkipReason
+import de.baschek.gymapp.core.training.StopwatchState
 import de.baschek.gymapp.core.training.canAddSet
+import de.baschek.gymapp.core.training.isPerSide
+import de.baschek.gymapp.core.training.isTimed
+import de.baschek.gymapp.core.training.stopwatchState
+import de.baschek.gymapp.core.training.targetLine
 import de.baschek.gymapp.core.training.hasSkippedSets
 import de.baschek.gymapp.core.training.setRows
 import de.baschek.gymapp.core.training.viewExerciseIndex
 import de.baschek.gymapp.core.training.warmupProposal
 import de.baschek.gymapp.core.training.weightHint
+import de.baschek.gymapp.timer.TimerPhase
 import de.baschek.gymapp.telemetry.Telemetry
 import de.baschek.gymapp.ui.Navigator
 import de.baschek.gymapp.ui.Routes
@@ -88,6 +95,7 @@ private fun reasonText(ex: SessionExercise, total: Double): String? {
         "cross_gym_estimate" -> "Schätzung aus einem anderen Studio. Vorsichtig testen."
         "guided_estimate" -> "Vorsichtiger Startwert aus einer verwandten Übung."
         "plan_weight" -> "Startgewicht aus dem Plan."
+        "deload_after_failures" -> "Eine Stufe leichter: die letzten zwei Trainings mit dem Arbeitsgewicht waren zu schwer."
         else -> null
     }
 }
@@ -108,6 +116,7 @@ internal fun TrainingScreen(sessionId: String, session: Session, vm: WorkoutView
     val repsOverride by vm.repsOverride.collectAsStateWithLifecycle()
     val bodyWeight by vm.bodyWeight.collectAsStateWithLifecycle()
     val now = rememberNow(1000)
+    val timer by vm.timer.collectAsStateWithLifecycle()
 
     var sheet by rememberSaveable { mutableStateOf<String?>(null) }
     var confirmFinish by rememberSaveable { mutableStateOf(false) }
@@ -117,6 +126,10 @@ internal fun TrainingScreen(sessionId: String, session: Session, vm: WorkoutView
     val ex = session.exercises.getOrNull(exIndex)
     val set = ex?.sets?.firstOrNull { it.status == SetStatus.PENDING }
     val warm = set?.setType == SetType.WARMUP
+    val runningSetTimer = timer?.takeIf { it.phase == TimerPhase.SET }
+    val timedHere = runningSetTimer != null && ex != null && set != null && runningSetTimer.matchesSet(sessionId, ex.id, set.id)
+    val elapsed = if (timedHere) runningSetTimer!!.elapsedSeconds(now) else 0
+    val stopwatch = stopwatchState(ex != null && ex.isTimed, set != null, timedHere, runningSetTimer != null && !timedHere)
 
     val info = ex?.let { machines[it.exerciseId] }
     val levels = info?.levels.orEmpty()
@@ -128,10 +141,10 @@ internal fun TrainingScreen(sessionId: String, session: Session, vm: WorkoutView
     val overrideReps = if (ex != null && set != null) NotificationReps.valueFor(repsOverride, sessionId, ex.id, set.id) else null
     val draft = remember(set?.id, hasProfile, acceptedForEx) { buildDraft(ex, set, levels, addonList, wheel, acceptedForEx, overrideReps) }
     // "−1 / +1" in the notification while this screen is open: the entry follows the shared value (weight edits stay).
-    LaunchedEffect(set?.id, overrideReps) { overrideReps?.let { draft.value = it } }
+    LaunchedEffect(set?.id, overrideReps) { overrideReps?.let { draft.value = it; draft.valueRight = it } }
 
     val hint = remember(ex, info, bodyWeight, warm) {
-        if (ex == null || warm || !weighted) null else weightHint(ex, info?.candidates.orEmpty(), info?.workingWeightKg, bodyWeight)
+        if (ex == null || warm || !weighted) null else weightHint(ex, info?.levels.orEmpty(), info?.workingWeightKg, bodyWeight, info?.addons.orEmpty())
     }
 
     val workingTotal = ex?.sets?.count { it.setType == SetType.WORKING } ?: 0
@@ -144,8 +157,11 @@ internal fun TrainingScreen(sessionId: String, session: Session, vm: WorkoutView
                 SetInput(
                     weightKg = if (weighted) draft.total else null,
                     value = draft.value,
+                    valueRight = if (ex.isPerSide && !warm) draft.valueRight else null,
                     effort = draft.effortBand(warm),
                     addonWeightsKg = draft.addons.sorted().takeIf { it.isNotEmpty() && weighted },
+                    // the effort picker is visible in the set entry: the band counts as entered (spec E)
+                    effortSource = if (warm) null else EffortSource.USER,
                 ),
             )
         }
@@ -204,12 +220,13 @@ internal fun TrainingScreen(sessionId: String, session: Session, vm: WorkoutView
                         ex = ex, draft = draft, weighted = weighted, warm = warm, levels = levels, addonList = addonList, wheel = wheel,
                         screen = SCREEN,
                         onValueEdited = vm::clearRepsOverride,
+                        onWeightEdited = { vm.updatePlannedWeight(ex.id, set.id, it) },
                         onCreateProfile = tracked(SCREEN, "create_profile") { session.gymId?.let { nav.push(Routes.machine(it, ex.exerciseId)) } },
                         afterWeight = {
                             if (hint != null) {
                                 WeightHintBlock(
                                     hint, applied = abs(draft.total - hint.weightKg) < 1e-6,
-                                    onApply = { draft.applyTotal(hint.weightKg, levels, addonList) },
+                                    onApply = { draft.applyTotal(hint.weightKg, levels, addonList); vm.updatePlannedWeight(ex.id, set.id, draft.total) },
                                     screen = SCREEN, modifier = Modifier.padding(top = Spacing.s4),
                                 )
                             } else if (!warm && workingDone == 0) {
@@ -219,6 +236,10 @@ internal fun TrainingScreen(sessionId: String, session: Session, vm: WorkoutView
                             }
                         },
                     )
+                    if (runningSetTimer != null && !timedHere) {
+                        Text("Eine Zeitmessung für einen anderen Satz läuft. Wechsle dorthin oder brich sie ab.", style = MaterialTheme.typography.bodyMedium)
+                        LinkButton("Zeitmessung abbrechen", tracked(SCREEN, "timer_cancel_other") { vm.cancelSetTimer() }, height = Spacing.TouchMin)
+                    }
                 } else {
                     FinishedExerciseCard(
                         ex,
@@ -233,7 +254,35 @@ internal fun TrainingScreen(sessionId: String, session: Session, vm: WorkoutView
         }
 
         PinnedBottom(Modifier.align(Alignment.BottomCenter).onSizeChanged { pinnedPx = it.height }) {
-            PrimaryButton("Satz geschafft", onClick = logSet, icon = GymIcons.Check, height = 64.dp, enabled = ex != null && set != null)
+            // Timed sets (hold, plank): the stopwatch is the main action and always pinned, never below the wheels.
+            when (stopwatch) {
+                StopwatchState.RUNNING -> {
+                    Row(Modifier.fillMaxWidth().padding(bottom = Spacing.s2), verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(Spacing.s3)) {
+                        Text(
+                            formatElapsed(elapsed.toLong()),
+                            style = MaterialTheme.typography.displayMedium.copy(fontWeight = FontWeight.Bold, fontFeatureSettings = "tnum"),
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        targetLine(ex!!.target).takeIf { it.isNotEmpty() }?.let {
+                            Text(it, Modifier.padding(bottom = 10.dp), style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    PrimaryButton("Stopp und Satz speichern", onClick = logSet, icon = GymIcons.Check, height = 64.dp, enabled = elapsed > 0)
+                    LinkButton("Zeitmessung abbrechen", tracked(SCREEN, "timer_cancel") { vm.cancelSetTimer() }, Modifier.fillMaxWidth(), height = 44.dp)
+                }
+                StopwatchState.IDLE, StopwatchState.BLOCKED -> {
+                    PrimaryButton(
+                        "Zeit starten", icon = GymIcons.Play, height = 64.dp, enabled = stopwatch == StopwatchState.IDLE,
+                        onClick = tracked(SCREEN, "timer_start") { vm.startTimedSet(ex!!.id, set!!.id, ex.name) },
+                    )
+                    LinkButton(
+                        "${fmtNum(draft.value)} s ohne Messung speichern", logSet, Modifier.fillMaxWidth(), height = 44.dp,
+                        enabled = stopwatch == StopwatchState.IDLE,
+                    )
+                }
+                StopwatchState.NONE ->
+                    PrimaryButton("Satz geschafft", onClick = logSet, icon = GymIcons.Check, height = 64.dp, enabled = ex != null && set != null && (runningSetTimer == null || timedHere))
+            }
             val pad = PaddingValues(horizontal = 0.dp)
             // Four equal columns; labels never wrap. Disabled actions stay readable (60 % instead of 40 %).
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -427,6 +476,7 @@ private fun CorrectSetSheet(
                         value = draft.value,
                         effort = draft.effortBand(warm),
                         addonWeightsKg = draft.addons.sorted().takeIf { it.isNotEmpty() && weighted },
+                        valueRight = if (ex.isPerSide && !warm) draft.valueRight else null,
                     ),
                 )
             },

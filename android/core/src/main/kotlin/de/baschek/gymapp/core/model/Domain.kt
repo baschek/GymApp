@@ -66,6 +66,8 @@ object SuggestionReason {
     const val CROSS_GYM_ESTIMATE = "cross_gym_estimate"
     const val GUIDED_ESTIMATE = "guided_estimate"
     const val PLAN_WEIGHT = "plan_weight"
+    /** The working weight one level lower after two sessions in a row that failed at it (amendment H). */
+    const val DELOAD_AFTER_FAILURES = "deload_after_failures"
 }
 
 /** Gym id used when a session was done somewhere that is not a configured gym. */
@@ -95,6 +97,17 @@ val EffortLowerBound: Map<String, Int> = mapOf(
 )
 
 val SelectableEffortBands = listOf("limit", "one_two", "three_four", "five_plus")
+
+/**
+ * Where the effort of a set came from (`sets[].effort_source`, optional, amendment H). [USER]: the person chose the
+ * band (phone effort picker, watch effort picker); [AUTO]: a preselected band that was saved without a choice (watch
+ * timeout, notification "Satz geschafft"). Missing (older data) counts as unknown. Only [USER] counts as real reserve
+ * for the single-set proof of the progression rules.
+ */
+object EffortSource {
+    const val USER = "user"
+    const val AUTO = "auto"
+}
 
 @Serializable
 data class PackItem(
@@ -138,6 +151,11 @@ data class Exercise(
     @SerialName("muscle_groups") val muscleGroups: List<String>? = null,
     /** Optional finer muscle areas (amendment G), keys of [MuscleSub]; each belongs to one of [muscleGroups]. */
     @SerialName("muscle_subgroups") val muscleSubgroups: List<String>? = null,
+    /**
+     * Left/right exercise (amendment I): every set has two rep counts, [SetLog.repsLeft] and [SetLog.repsRight], with one
+     * shared weight. Copied to [SessionExercise.perSide] when a session starts. Only meaningful for reps targets.
+     */
+    @SerialName("per_side") val perSide: Boolean? = null,
 )
 
 @Serializable
@@ -223,10 +241,20 @@ data class SetLog(
     @SerialName("weight_kg") val weightKg: Double? = null,
     /** Add-ons that are part of [weightKg] (amendment C). */
     @SerialName("addon_weights_kg") val addonWeightsKg: List<Double>? = null,
+    /**
+     * Reps of the set. For a per-side exercise ([SessionExercise.perSide]) this is the number that counts for progression,
+     * volume-free statistics and old readers: the MINIMUM of [repsLeft] and [repsRight] (amendment I).
+     */
     val reps: Int? = null,
+    /** Reps of the left side of a per-side set (amendment I); null for ordinary sets and data from before the feature. */
+    @SerialName("reps_left") val repsLeft: Int? = null,
+    /** Reps of the right side of a per-side set (amendment I). */
+    @SerialName("reps_right") val repsRight: Int? = null,
     val seconds: Int? = null,
     val meters: Double? = null,
     val effort: String? = null,
+    /** [EffortSource] of [effort]; null when unknown (older clients) or without effort. */
+    @SerialName("effort_source") val effortSource: String? = null,
     @SerialName("set_duration_seconds") val setDurationSeconds: Int? = null,
     @SerialName("rest_before_seconds") val restBeforeSeconds: Int? = null,
     @SerialName("setup_before_seconds") val setupBeforeSeconds: Int? = null,
@@ -248,6 +276,8 @@ data class SessionExercise(
     @SerialName("rest_seconds") val restSeconds: Int = 90,
     @SerialName("superset_group") val supersetGroup: String? = null,
     @SerialName("planned_sets") val plannedSets: Int = 0,
+    /** Copy of [Exercise.perSide] taken at session start (amendment I): the sets have left and right reps. */
+    @SerialName("per_side") val perSide: Boolean? = null,
     @SerialName("suggested_weight_kg") val suggestedWeightKg: Double? = null,
     @SerialName("suggestion_reason") val suggestionReason: String? = null,
     @SerialName("suggestion_source_gym_id") val suggestionSourceGymId: String? = null,

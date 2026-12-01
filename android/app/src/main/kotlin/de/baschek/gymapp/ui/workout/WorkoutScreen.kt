@@ -127,7 +127,7 @@ fun WorkoutScreen(sessionId: String, nav: Navigator) {
                 val increases by vm.celebrations.collectAsStateWithLifecycle()
                 val shown = increases
                 when {
-                    celebrated || !vm.sawActive || (shown != null && shown.isEmpty()) ->
+                    celebrated || l.finishedOnWatch || !vm.sawActive || (shown != null && shown.isEmpty()) ->
                         SummaryScreen(l.id, session, vm, onDone = { nav.resetTo(Routes.TODAY) })
                     shown == null -> Box(Modifier.fillMaxSize())
                     else -> WeightIncreaseCelebration(shown, onDone = { celebrated = true })
@@ -170,6 +170,7 @@ internal fun lastWorking(ex: SessionExercise): SetLog? =
 
 /** Total weight a set starts with: the last working weight of the exercise, else the suggestion. */
 internal fun prefillTotal(ex: SessionExercise, set: SetLog, levels: List<Double>): Double {
+    set.weightKg?.let { return it }
     // a weight the assistant planned for the open sets wins until the next set is logged (amendment D)
     val planned = ex.sets.firstOrNull { it.status == SetStatus.PENDING && it.setType == SetType.WORKING }?.weightKg
     val base = planned ?: lastWorking(ex)?.weightKg ?: ex.suggestedWeightKg ?: levels.minOrNull() ?: 20.0
