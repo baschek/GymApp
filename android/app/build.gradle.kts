@@ -15,7 +15,7 @@ android {
     sourceSets["main"].kotlin.srcDir("../navrec/src")
     sourceSets["main"].kotlin.srcDir("../wear-transport/src")
     namespace = "de.baschek.gymapp"
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "de.baschek.gymapp"
