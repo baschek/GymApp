@@ -34,6 +34,7 @@ import de.baschek.gymapp.data.Profile
 import de.baschek.gymapp.telemetry.Telemetry
 import de.baschek.gymapp.core.live.LiveUpdateStatus
 import de.baschek.gymapp.timer.LiveUpdateSupport
+import de.baschek.gymapp.ui.health.HealthExportSettings
 import de.baschek.gymapp.ui.ConflictSheet
 import de.baschek.gymapp.ui.Navigator
 import de.baschek.gymapp.ui.Routes
@@ -134,6 +135,10 @@ fun SettingsScreen(nav: Navigator) {
                 }
             }
         }
+
+        item { de.baschek.gymapp.recorder.RecorderSettings() }
+        item { HealthExportSettings(profile) }
+        item { de.baschek.gymapp.ui.health.TessHeartSettings(profile) }
 
         item {
             Column {

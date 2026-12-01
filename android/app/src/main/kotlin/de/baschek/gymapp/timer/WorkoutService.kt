@@ -115,8 +115,9 @@ class WorkoutService : Service() {
                     container.workout.repsOverride,
                 ) { session, gyms, timer, focus, repsOverride ->
                     ServiceView(session?.takeIf { it.value.status == "active" }, gyms, timer, focus, repsOverride)
-                }
-                    .collectLatest { (session, gyms, timer, focus, repsOverride) ->
+                }.combine(container.repository.observeSetting("watch_alarm_leader")) { view, leader -> view to leader }
+                    .collectLatest { (view, leader) ->
+                        val (session, gyms, timer, focus, repsOverride) = view
                         if (session == null) {
                             RestAlarmScheduler.cancel(this@WorkoutService)
                             RestAlarmReceiver.cancelNotification(this@WorkoutService)
@@ -136,7 +137,7 @@ class WorkoutService : Service() {
                         // Doze-safe rest-end alarm (vibration + "Pause vorbei"); null cancels it
                         // (skip, set logged, rest reached, workout ended). "+15 s" re-plans it.
                         val alarmAt = RestAlarm.triggerAt(timer?.phase == TimerPhase.REST, timer?.endsAtMillis, now)
-                        if (alarmAt != null) {
+                        if (alarmAt != null && leader != "watch") {
                             RestAlarmScheduler.schedule(this@WorkoutService, alarmAt)
                         } else {
                             RestAlarmScheduler.cancel(this@WorkoutService)
@@ -222,8 +223,11 @@ class WorkoutService : Service() {
             getString(R.string.notif_title, exercise.name, setNo, exercise.sets.size)
         } else getString(R.string.notif_session_running)
 
-        val planned = next?.let {
-            NotificationReps.summary(it.prefill.weightKg, it.prefill.value, it.exercise.target.metric, it.prefill.effort, prefillLabels())
+        // While the stopwatch of that very set runs, "Satz geschafft" saves the measured time, not the prefill: the
+        // chronometer shows the time, so the planned value is left out of the text.
+        val measuring = timer != null && timer.phase == TimerPhase.SET && next != null && timer.matchesSet(next.sessionId, next.exercise.id, next.set.id)
+        val planned = next?.takeUnless { measuring }?.let {
+            NotificationReps.summary(it.prefill.weightKg, it.prefill.value, it.exercise.target.metric, it.prefill.effort, prefillLabels(), it.prefill.valueRight)
         }
         val phase = when (timer?.phase) {
             TimerPhase.SET -> getString(R.string.workout_timer_set)

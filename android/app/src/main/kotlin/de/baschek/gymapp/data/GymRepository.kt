@@ -1,5 +1,6 @@
 package de.baschek.gymapp.data
 
+import android.util.Log
 import androidx.room.withTransaction
 import de.baschek.gymapp.core.model.AdjustmentStatus
 import de.baschek.gymapp.core.model.BodyWeight
@@ -7,6 +8,7 @@ import de.baschek.gymapp.core.model.DayWorkout
 import de.baschek.gymapp.core.model.DayWorkoutStatus
 import de.baschek.gymapp.core.model.SOURCE_DAY_WORKOUT
 import de.baschek.gymapp.core.training.asPlan
+import de.baschek.gymapp.core.training.targetFor
 import de.baschek.gymapp.core.training.isExpired
 import de.baschek.gymapp.core.training.markDismissed
 import de.baschek.gymapp.core.training.markExpired
@@ -18,6 +20,19 @@ import de.baschek.gymapp.core.training.applyAdjustment
 import de.baschek.gymapp.core.training.describeAdjustment
 import de.baschek.gymapp.core.training.revertAdjustment
 import kotlinx.serialization.builtins.ListSerializer
+import de.baschek.gymapp.core.wear.events.ConflictChoice
+import de.baschek.gymapp.core.wear.events.WorkoutBatchResult
+import de.baschek.gymapp.core.wear.events.applyWorkoutBatch
+import de.baschek.gymapp.core.wear.events.EventReceipt
+import de.baschek.gymapp.core.wear.events.EventRejections
+import de.baschek.gymapp.core.wear.events.EventResult
+import de.baschek.gymapp.core.wear.events.ReplicaState
+import de.baschek.gymapp.core.wear.events.WorkoutEvent
+import de.baschek.gymapp.core.wear.events.WorkoutTimer
+import de.baschek.gymapp.timer.PersistedTimer
+import de.baschek.gymapp.core.wear.events.WorkoutEvents
+import de.baschek.gymapp.core.wear.events.WatchCatalog
+import de.baschek.gymapp.core.wear.events.WorkoutProfile
 import de.baschek.gymapp.core.model.GymJson
 import de.baschek.gymapp.core.model.DocumentCodec
 import de.baschek.gymapp.core.model.Entity
@@ -67,6 +82,7 @@ import de.baschek.gymapp.data.db.OutboxEntity
 import de.baschek.gymapp.data.db.SettingEntity
 import de.baschek.gymapp.data.db.TelemetryEntity
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -102,6 +118,9 @@ data class AdjustmentNotice(val id: String, val text: String)
 
 /** The goal document plus its last change time. */
 data class GoalState(val goal: Goal, val updatedAt: String?)
+
+private val watchReceiptSerializer = ListSerializer(EventReceipt.serializer())
+private const val FINISHED_WATCH_RECEIPT_HISTORY = 20
 
 /**
  * The ONLY access path to the database. ViewModels, workers and services talk
@@ -273,6 +292,229 @@ class GymRepository(
         activeProfile.flatMapLatest { p -> dao.observeDoc(p, Entity.GOAL, GOAL_ID) }
             .map { row -> row?.toStored(Goal.serializer())?.let { GoalState(it.value, row?.updatedAt) } }
 
+    /** Snapshot only personal documents. Raw fields and stable IDs are preserved. */
+    suspend fun watchCatalog(): WatchCatalog? = watchCatalogSnapshot()?.first
+
+    /** Catalog plus all existing session IDs, including the active session, from one Room snapshot. */
+    suspend fun watchCatalogSnapshot(): Pair<WatchCatalog, List<String>>? = db.withTransaction {
+        if (currentProfile() != Profile.PERSONAL) return@withTransaction null
+        // The watch needs finished sessions as progression history; the active one reaches it as events.
+        suspend fun docs(entity: String, activeToo: Boolean = true) = dao.getDocs(Profile.PERSONAL, entity)
+            .filter { activeToo || it.status != SessionStatus.ACTIVE }
+            .associate { it.id to parseObject(it.data) }
+        WatchCatalog(
+            profile = WorkoutProfile.PERSONAL,
+            gyms = docs(Entity.GYM), plans = docs(Entity.PLAN), exercises = docs(Entity.EXERCISE),
+            machineProfiles = docs(Entity.MACHINE_PROFILE), sessions = docs(Entity.SESSION, activeToo = false),
+            dayWorkouts = docs(Entity.DAY_WORKOUT),
+        ) to dao.getDocs(Profile.PERSONAL, Entity.SESSION).map { it.id }.sorted()
+    }
+
+    /** Triggers a fresh transactionally consistent snapshot whenever a catalog document changes. */
+    fun observeWatchCatalogChanges(): Flow<Unit> = combine(
+        dao.observeDocs(Profile.PERSONAL, Entity.GYM), dao.observeDocs(Profile.PERSONAL, Entity.PLAN),
+        dao.observeDocs(Profile.PERSONAL, Entity.EXERCISE), dao.observeDocs(Profile.PERSONAL, Entity.MACHINE_PROFILE),
+        dao.observeDocs(Profile.PERSONAL, Entity.SESSION).map { docs ->
+            // Set-by-set edits of the running workout must not republish the whole catalog.
+            docs.map { it.id to if (it.status == SessionStatus.ACTIVE) "active" else it.data.hashCode().toString() }
+        }.distinctUntilChanged(),
+        dao.observeDocs(Profile.PERSONAL, Entity.DAY_WORKOUT),
+    ) { Unit }.combine(activeProfile) { _, _ -> Unit }
+
+    /** Each operation, including its timer and progression, commits independently. */
+    suspend fun importWatchEvents(events: List<WorkoutEvent>): WorkoutBatchResult {
+        val personal = db.withTransaction {
+            if (currentProfile() != Profile.PERSONAL) return@withTransaction false
+            pruneWatchReplicas(keep = events.mapTo(mutableSetOf()) { it.sessionId })
+            true
+        }
+        if (!personal) return WorkoutBatchResult(emptyList(), 0, null)
+        return applyWorkoutBatch(events) { event ->
+            try {
+                db.withTransaction { receiveWatchEvent(event, fromPhone = false) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                Log.w("WorkoutEvents", "Watch event will be retried after ${error.javaClass.simpleName}")
+                EventResult.Rejected("event_failed")
+            }
+        }
+    }
+
+    suspend fun importWatchEvent(event: WorkoutEvent, fromPhone: Boolean = false): EventResult = db.withTransaction {
+        if (currentProfile() != Profile.PERSONAL) return@withTransaction EventResult.Rejected("local_only")
+        pruneWatchReplicas(keep = setOf(event.sessionId))
+        receiveWatchEvent(event, fromPhone)
+    }
+
+    private suspend fun receiveWatchEvent(event: WorkoutEvent, fromPhone: Boolean): EventResult {
+        if (currentProfile() != Profile.PERSONAL || event.profile != WorkoutProfile.PERSONAL)
+            return EventResult.Rejected("local_only")
+        fun receiptKey(id: String) = EventRejections.receiptKey(event.sessionId, id)?.let { "watch_rejected:$it" }
+        val key = receiptKey(event.eventId)
+        key?.let { dao.getSetting(it) }?.let { return EventResult.Rejected(it) }
+        val predecessorKey = event.predecessorEventId?.let(::receiptKey)
+        val result = applyWatchEvent(event, fromPhone, predecessorKey != null && dao.getSetting(predecessorKey) != null)
+        if (result is EventResult.Rejected && EventRejections.shouldAcknowledge(result)) {
+            if (key != null) {
+                dao.putSetting(SettingEntity(key, result.reason))
+                dao.trimSettingHistory("watch_rejected:*", WorkoutEvents.MAX_RECEIPTS)
+            }
+            Log.w("WorkoutEvents", "Watch event rejected permanently: ${result.reason}")
+        }
+        return result
+    }
+
+    /** Called inside the transaction for the incoming operation or the local resolution. */
+    private suspend fun applyWatchEvent(event: WorkoutEvent, fromPhone: Boolean, predecessorWasRejected: Boolean = false): EventResult {
+        if (event.profile != WorkoutProfile.PERSONAL) return EventResult.Rejected("local_only")
+        val currentRow = dao.getDoc(Profile.PERSONAL, Entity.SESSION, event.sessionId)
+        if (currentRow?.deleted == true) return EventResult.Rejected("deleted_session")
+        val currentRaw = currentRow?.let { parseObject(it.data) }
+        val key = "watch_replica:${event.sessionId}"
+        val stored = dao.getSetting(key)?.let { GymJson.decodeFromString(ReplicaState.serializer(), it) }
+        val initial = stored?.copy(document = currentRaw ?: stored.document)
+            ?: ReplicaState(WorkoutProfile.PERSONAL, event.sessionId, currentRaw ?: event.before,
+                receipts = if (currentRaw == null) emptyList() else archivedWatchReceipts(event.sessionId))
+        val applied = WorkoutEvents.apply(initial, event, predecessorWasRejected)
+        if (applied is EventResult.Replayed) {
+            dao.putSetting(SettingEntity("watch_companion_enabled", "1"))
+            return applied
+        }
+        if (applied !is EventResult.Applied) return applied
+        val typed = runCatching { DocumentCodec.decode(Session.serializer(), applied.state.document) }.getOrNull()
+            ?: return EventResult.Rejected("invalid_session")
+        if (typed.gymId.isNullOrBlank() || typed.status !in setOf(SessionStatus.ACTIVE, SessionStatus.COMPLETED))
+            return EventResult.Rejected("invalid_session")
+        val otherActive = dao.getActiveSession(Profile.PERSONAL)
+        if (typed.status == SessionStatus.ACTIVE && otherActive != null && otherActive.id != event.sessionId)
+            return EventResult.Rejected("other_active_session")
+        val before = currentRow?.toStored(Session.serializer())?.value
+        val history = allSessions(Profile.PERSONAL)
+        var merged = applied.state.document
+        val pendingProgressionKey = "watch_progression_pending:${event.sessionId}"
+        val hasConflicts = applied.state.conflicts.isNotEmpty()
+        if (hasConflicts && (typed.status == SessionStatus.COMPLETED || before?.status == SessionStatus.COMPLETED)) {
+            dao.putSetting(SettingEntity(pendingProgressionKey, "1"))
+        } else if (typed.status == SessionStatus.COMPLETED &&
+            (before?.status != SessionStatus.COMPLETED || dao.getSetting(pendingProgressionKey) != null)) {
+            val ended = typed.completedAt ?: return EventResult.Rejected("missing_finish_time")
+            val duration = typed.durationSeconds ?: return EventResult.Rejected("missing_duration")
+            if (dao.getSetting(pendingProgressionKey) != null && before?.status == SessionStatus.COMPLETED) {
+                dao.getDocs(Profile.PERSONAL, Entity.MILESTONE).mapNotNull { it.toStored(Milestone.serializer()) }
+                    .filter { it.value.sessionId == event.sessionId }.forEach { deleteDocument(Entity.MILESTONE, it.id) }
+            }
+            val finished = coreFinishSession(event.sessionId, typed, SetStatus.SKIPPED_OTHER, ended, duration,
+                newId, history.filter { it.first != event.sessionId }, manualBaselines(Profile.PERSONAL))
+            merged = DocumentCodec.encodeMerged(Session.serializer(), finished.session, merged)
+            finished.workingWeights.forEach { (weightKey, value) -> setWorkingWeight(Profile.PERSONAL, weightKey, value) }
+            finished.milestones.forEach { put(Profile.PERSONAL, Entity.MILESTONE, it.id, it.milestone, Milestone.serializer()) }
+            dao.deleteSetting(pendingProgressionKey)
+        } else if (typed.status == SessionStatus.ACTIVE && !hasConflicts &&
+            (before?.status == SessionStatus.COMPLETED || dao.getSetting(pendingProgressionKey) != null)) {
+            val milestones = dao.getDocs(Profile.PERSONAL, Entity.MILESTONE)
+                .mapNotNull { it.toStored(Milestone.serializer()) }.filter { it.value.sessionId == event.sessionId }
+            milestones.forEach { deleteDocument(Entity.MILESTONE, it.id) }
+            val keys = listOfNotNull(before, typed).flatMap { session ->
+                session.gymId?.let { gym -> session.exercises.map { GymExerciseKey(gym, it.exerciseId) } }.orEmpty()
+            }.toSet()
+            recalculateWorkingWeights(history.map { if (it.first == event.sessionId) event.sessionId to typed else it },
+                keys, manualBaselines(Profile.PERSONAL)).forEach { (weightKey, value) -> setWorkingWeight(Profile.PERSONAL, weightKey, value) }
+            dao.deleteSetting(pendingProgressionKey)
+        } else if (typed.status == SessionStatus.COMPLETED && before != null) {
+            val keys = listOf(before, typed).flatMap { session ->
+                session.gymId?.let { gym -> session.exercises.map { GymExerciseKey(gym, it.exerciseId) } }.orEmpty()
+            }.toSet()
+            recalculateWorkingWeights(history.map { if (it.first == event.sessionId) event.sessionId to typed else it },
+                keys, manualBaselines(Profile.PERSONAL)).forEach { (weightKey, value) -> setWorkingWeight(Profile.PERSONAL, weightKey, value) }
+        }
+        typed.dayWorkoutId?.let { dayId ->
+            val day = dao.getDoc(Profile.PERSONAL, Entity.DAY_WORKOUT, dayId)?.takeIf { !it.deleted }?.toStored(DayWorkout.serializer())
+            if (day != null && day.value.status == DayWorkoutStatus.OFFERED)
+                put(Profile.PERSONAL, Entity.DAY_WORKOUT, dayId, day.value.markStarted(event.sessionId, typed.startedAt), DayWorkout.serializer())
+        }
+        val ts = nowIso()
+        val idx = IndexColumns.extract(Entity.SESSION, merged)
+        dao.upsertDoc(DocumentEntity(Profile.PERSONAL, Entity.SESSION, event.sessionId, currentRow?.rev, ts, false,
+            currentRow?.origin ?: Origin.APP, merged.toString(), idx.planId, idx.gymId, idx.exerciseId, idx.status, idx.sortAt))
+        enqueue(Entity.SESSION, event.sessionId, PushOp.UPSERT, currentRow?.rev, ts, merged)
+        val finalState = applied.state.copy(document = merged)
+        if (finalState.lastOperation?.eventId == event.eventId) {
+            dao.putSetting(SettingEntity("watch_alarm_leader", if (fromPhone) "phone" else "watch"))
+            dao.putSetting(SettingEntity("watch_leader_event", event.eventId))
+            if (!fromPhone) {
+                val timer = finalState.timer
+                if (timer == null) dao.deleteSetting(SettingKeys.TIMER_STATE)
+                else {
+                    val end = timer.endsAtMillis
+                    val seconds = if (timer.phase == "REST" && end != null)
+                        ((end - timer.startedAtMillis).coerceAtLeast(0) / 1000).coerceAtMost(Int.MAX_VALUE.toLong()).toInt() else 0
+                    val persisted = PersistedTimer(timer.phase, timer.startedAtMillis, timer.label, seconds,
+                        timer.pendingRestSeconds, timer.pendingSetupSeconds, timer.sessionId, timer.exerciseId, timer.setId)
+                    dao.putSetting(SettingEntity(SettingKeys.TIMER_STATE, GymJson.encodeToString(PersistedTimer.serializer(), persisted)))
+                }
+            }
+        }
+        dao.putSetting(SettingEntity(key, GymJson.encodeToString(ReplicaState.serializer(), finalState)))
+        dao.putSetting(SettingEntity("watch_companion_enabled", "1"))
+        return EventResult.Applied(finalState)
+    }
+
+    /** Upgrade existing installations even when neither device sends another event. */
+    suspend fun cleanOrphanWatchConflicts() = db.withTransaction { pruneWatchReplicas(orphansOnly = true) }
+
+    private suspend fun clearOrphanWatchConflict(row: SettingEntity, id: String, hasOutgoing: Boolean) {
+        // Keep receipts while an outgoing operation still depends on this replica.
+        if (!hasOutgoing) dao.deleteSetting(row.name)
+        else {
+            val state = runCatching { GymJson.decodeFromString(ReplicaState.serializer(), row.value) }.getOrNull()
+            if (state != null && state.conflicts.isNotEmpty()) dao.putSetting(row.copy(
+                value = GymJson.encodeToString(ReplicaState.serializer(), state.copy(conflicts = emptyList()))))
+        }
+        dao.deleteSetting("watch_progression_pending:$id")
+    }
+
+    /** Used when opening the summary so a remote finish does not start local celebration screens. */
+    suspend fun lastSessionEditFromWatch(sessionId: String): Boolean = db.withTransaction {
+        if (currentProfile() != Profile.PERSONAL) return@withTransaction false
+        val stored = dao.getSetting("watch_replica:$sessionId") ?: return@withTransaction false
+        val device = GymJson.decodeFromString(ReplicaState.serializer(), stored).lastOperation?.deviceId
+        device != null && device != dao.getSetting("watch_phone_device_id")
+    }
+
+    fun observeWatchConflicts(): Flow<List<ReplicaState>> = combine(
+        activeProfile, dao.observeSettingsPrefix("watch_replica:"),
+    ) { profile, rows ->
+        if (profile != Profile.PERSONAL) emptyList() else rows.mapNotNull {
+            runCatching { GymJson.decodeFromString(ReplicaState.serializer(), it.value) }.getOrNull()
+        }.filter { it.conflicts.isNotEmpty() }
+    }.distinctUntilChanged()
+
+    /** Resolve and enqueue the exact resolution in the same transaction as the changed session. */
+    suspend fun resolveWatchConflicts(sessionId: String, choice: ConflictChoice): Boolean = db.withTransaction {
+        if (currentProfile() != Profile.PERSONAL) return@withTransaction false
+        val key = "watch_replica:$sessionId"
+        val stored = dao.getSetting(key) ?: return@withTransaction true
+        val state = GymJson.decodeFromString(ReplicaState.serializer(), stored)
+        if (state.conflicts.isEmpty()) return@withTransaction true
+        val raw = dao.getDoc(Profile.PERSONAL, Entity.SESSION, sessionId)?.takeIf { !it.deleted }?.let { parseObject(it.data) }
+            ?: run {
+                clearOrphanWatchConflict(SettingEntity(key, stored), sessionId, pendingPhoneEventFor(sessionId) != null)
+                return@withTransaction true
+            }
+        val deviceKey = "watch_phone_device_id"
+        val device = dao.getSetting(deviceKey) ?: newId().also { dao.putSetting(SettingEntity(deviceKey, it)) }
+        val preceding = if (dao.getSetting("watch_peer_event_protocol") == "2") pendingPhoneEventFor(sessionId) else null
+        val stamp = maxOf(clock().toEpochMilli(), (state.lastOperation?.occurredAtMillis ?: -1L) + 1L)
+        val event = WorkoutEvents.createResolution(state.copy(document = raw), choice, newId(), device, stamp)
+            .copy(predecessorEventId = preceding?.eventId)
+        val result = applyWatchEvent(event, fromPhone = true)
+        if (result !is EventResult.Applied) return@withTransaction false
+        dao.putSetting(SettingEntity("watch_outgoing:${event.occurredAtMillis.toString().padStart(19, '0')}:${event.eventId}",
+            GymJson.encodeToString(WorkoutEvent.serializer(), event)))
+        true
+    }
+
     // ---- writing ------------------------------------------------------------
 
     private fun nowIso(): String = clock().truncatedTo(ChronoUnit.MILLIS).toString()
@@ -294,7 +536,121 @@ class GymRepository(
                 idx.planId, idx.gymId, idx.exerciseId, idx.status, idx.sortAt,
             ),
         )
-        if (profile == Profile.PERSONAL) enqueue(entity, id, PushOp.UPSERT, existing?.rev, ts, merged)
+        if (profile == Profile.PERSONAL) {
+            enqueue(entity, id, PushOp.UPSERT, existing?.rev, ts, merged)
+            if (entity == Entity.SESSION && raw != merged && sharedWithWatch(id, raw, merged))
+                enqueuePhoneWatchEvent(id, raw ?: merged, merged)
+        }
+    }
+
+    /** Only the active session, or one the watch already shares, is mirrored to the watch. */
+    private suspend fun sharedWithWatch(sessionId: String, before: JsonObject?, after: JsonObject): Boolean {
+        fun active(o: JsonObject?) = (o?.get("status") as? kotlinx.serialization.json.JsonPrimitive)?.content == SessionStatus.ACTIVE
+        return active(before) || active(after) || dao.getSetting("watch_replica:$sessionId") != null
+    }
+
+    private suspend fun archivedWatchReceipts(sessionId: String): List<EventReceipt> =
+        dao.getSetting("watch_receipts:$sessionId")
+            ?.let { GymJson.decodeFromString(watchReceiptSerializer, it) }.orEmpty()
+
+    /**
+     * Drops replica states of sessions that are no longer active, have no unresolved conflicts, no
+     * deferred progression and no unacknowledged phone event. [keep] contains sessions in the current delivery.
+     */
+    private suspend fun pruneWatchReplicas(keep: Set<String> = emptySet(), orphansOnly: Boolean = false) {
+        val replicas = dao.getSettingsPrefix("watch_replica:")
+        if (replicas.isEmpty()) return
+        val pending = dao.getSettingsPrefix("watch_outgoing:").mapNotNull {
+            runCatching { GymJson.decodeFromString(WorkoutEvent.serializer(), it.value).sessionId }.getOrNull()
+        }.toSet()
+        for (row in replicas) {
+            val id = row.name.removePrefix("watch_replica:")
+            if (id in keep) continue
+            val doc = dao.getDoc(Profile.PERSONAL, Entity.SESSION, id)
+            if (doc == null || doc.deleted) {
+                clearOrphanWatchConflict(row, id, id in pending)
+                continue
+            }
+            if (orphansOnly || id in pending || dao.getSetting("watch_progression_pending:$id") != null) continue
+            val state = runCatching { GymJson.decodeFromString(ReplicaState.serializer(), row.value) }.getOrNull()
+            if (state != null && state.conflicts.isNotEmpty()) continue
+            if (doc.status == SessionStatus.ACTIVE) continue
+            // A peer may have enqueued a successor just before its predecessor was acknowledged.
+            if (state != null && state.receipts.isNotEmpty()) {
+                dao.putSetting(SettingEntity("watch_receipts:$id", GymJson.encodeToString(watchReceiptSerializer, state.receipts)))
+                dao.trimSettingHistory("watch_receipts:*", FINISHED_WATCH_RECEIPT_HISTORY)
+            }
+            dao.deleteSetting(row.name)
+        }
+    }
+
+    private suspend fun pendingPhoneEventFor(sessionId: String): WorkoutEvent? =
+        dao.getSettingsPrefix("watch_outgoing:").asReversed().firstNotNullOfOrNull { row ->
+            runCatching { GymJson.decodeFromString(WorkoutEvent.serializer(), row.value) }.getOrNull()
+                ?.takeIf { it.sessionId == sessionId }
+        }
+
+    private suspend fun enqueuePhoneWatchEvent(sessionId: String, before: JsonObject, after: JsonObject) {
+        if (dao.getSetting("watch_companion_enabled") != "1") return
+        val deviceKey = "watch_phone_device_id"
+        val device = dao.getSetting(deviceKey) ?: newId().also { dao.putSetting(SettingEntity(deviceKey, it)) }
+        val timer = dao.getSetting(SettingKeys.TIMER_STATE)?.let {
+            runCatching { GymJson.decodeFromString(PersistedTimer.serializer(), it) }.getOrNull()
+        }?.let { t -> t.phase?.let { phase ->
+            WorkoutTimer(phase, t.startedAtMillis, if (phase == "REST" && t.suggestedRestSeconds > 0)
+                t.startedAtMillis + t.suggestedRestSeconds * 1000L else null,
+                t.label, t.pendingRest, t.pendingSetup, t.sessionId, t.exerciseId, t.setId)
+        } }
+        val key = "watch_replica:$sessionId"
+        val prior = dao.getSetting(key)?.let { GymJson.decodeFromString(ReplicaState.serializer(), it) }
+        val preceding = if (dao.getSetting("watch_peer_event_protocol") == "2") pendingPhoneEventFor(sessionId) else null
+        val stamp = maxOf(clock().toEpochMilli(), (prior?.lastOperation?.occurredAtMillis ?: -1L) + 1L,
+            (preceding?.occurredAtMillis ?: -1L) + 1L)
+        val event = WorkoutEvent(newId(), device, stamp, WorkoutProfile.PERSONAL,
+            sessionId, before, after, timer, (after["focus_exercise_id"] as? kotlinx.serialization.json.JsonPrimitive)?.content,
+            predecessorEventId = preceding?.eventId)
+        val base = prior?.copy(document = before) ?: ReplicaState(WorkoutProfile.PERSONAL, sessionId, before)
+        val applied = WorkoutEvents.apply(base, event)
+        if (applied is EventResult.Applied)
+            dao.putSetting(SettingEntity(key, GymJson.encodeToString(ReplicaState.serializer(), applied.state)))
+        dao.putSetting(SettingEntity("watch_alarm_leader", "phone"))
+        dao.putSetting(SettingEntity("watch_leader_event", event.eventId))
+        dao.putSetting(SettingEntity("watch_outgoing:${event.occurredAtMillis.toString().padStart(19, '0')}:${event.eventId}",
+            GymJson.encodeToString(WorkoutEvent.serializer(), event)))
+    }
+
+    /** A trusted watch handshake enables durable phone events; existing pending events are never discarded. */
+    suspend fun enableWatchCompanion(peerEventProtocol: Int = 1) = db.withTransaction {
+        if (currentProfile() != Profile.PERSONAL) return@withTransaction
+        dao.putSetting(SettingEntity("watch_peer_event_protocol", peerEventProtocol.coerceIn(1, 2).toString()))
+        if (dao.getSetting("watch_companion_enabled") == "1") return@withTransaction
+        dao.putSetting(SettingEntity("watch_companion_enabled", "1"))
+        val session = dao.getActiveSession(Profile.PERSONAL) ?: return@withTransaction
+        val raw = parseObject(session.data)
+        enqueuePhoneWatchEvent(session.id, raw, raw)
+    }
+
+    /** A phone timer-only change is a normal ordered operation, with unchanged session data. */
+    suspend fun publishPhoneTimerEvent() = db.withTransaction {
+        if (currentProfile() != Profile.PERSONAL) return@withTransaction
+        val session = dao.getActiveSession(Profile.PERSONAL) ?: return@withTransaction
+        val raw = parseObject(session.data)
+        enqueuePhoneWatchEvent(session.id, raw, raw)
+    }
+
+    fun observePhoneWatchEvents(): Flow<List<WorkoutEvent>> = combine(
+        activeProfile, dao.observeSettingsPrefix("watch_outgoing:"),
+    ) { profile, rows ->
+        if (profile != Profile.PERSONAL) emptyList() else rows.mapNotNull {
+            runCatching { GymJson.decodeFromString(WorkoutEvent.serializer(), it.value) }.getOrNull()
+        }
+    }.distinctUntilChanged()
+
+    suspend fun acknowledgePhoneWatchEvent(eventId: String) = db.withTransaction {
+        if (currentProfile() == Profile.PERSONAL) {
+            dao.deleteWatchOutgoing(eventId)
+            pruneWatchReplicas()
+        }
     }
 
     private suspend fun enqueue(entity: String, id: String, op: String, baseRev: Long?, ts: String, data: JsonObject) {
@@ -393,19 +749,23 @@ class GymRepository(
         suggestion: StartSuggestion?,
     ): SessionExercise {
         val count = pe.modeSets.forMode(mode)
+        val measurementType = exercise?.measurementType ?: "load_reps"
         return SessionExercise(
             id = newId(),
             sourcePlanExerciseId = pe.id,
             exerciseId = pe.exerciseId,
             name = exercise?.name ?: pe.exerciseId,
             order = order,
-            measurementType = exercise?.measurementType ?: "load_reps",
+            measurementType = measurementType,
             loadDirection = exercise?.loadDirection ?: "higher",
             loadBasis = exercise?.loadBasis ?: "stack",
-            target = pe.target,
+            // a hold is measured in seconds whatever the plan says: only then the stopwatch is offered
+            target = targetFor(measurementType, pe.target),
             restSeconds = pe.restSeconds,
             supersetGroup = pe.supersetGroup,
             plannedSets = count,
+            // left/right exercise: the flag is copied, so a later change of the catalog cannot reinterpret this session
+            perSide = exercise?.perSide?.takeIf { it },
             suggestedWeightKg = suggestion?.weightKg,
             suggestionReason = suggestion?.reason,
             suggestionSourceGymId = suggestion?.sourceGymId,
@@ -417,6 +777,14 @@ class GymRepository(
         val p = currentProfile()
         val current = dao.getDoc(p, Entity.SESSION, id)?.takeIf { !it.deleted }?.toStored(Session.serializer()) ?: return@withTransaction
         put(p, Entity.SESSION, id, transform(current.value), Session.serializer())
+    }
+
+    /** Store a changed draft atomically, without emitting stale or duplicate updates. */
+    suspend fun updatePlannedSetWeight(id: String, exerciseId: String, setId: String, weight: Double) = db.withTransaction {
+        val p = currentProfile()
+        val current = dao.getDoc(p, Entity.SESSION, id)?.takeIf { !it.deleted }?.toStored(Session.serializer()) ?: return@withTransaction
+        val updated = de.baschek.gymapp.core.training.setPlannedSetWeight(current.value, exerciseId, setId, weight)
+        if (updated != current.value) put(p, Entity.SESSION, id, updated, Session.serializer())
     }
 
     /** Completes the session; pending sets get [pendingReason]; the gym's working weights follow the progression rules. */
